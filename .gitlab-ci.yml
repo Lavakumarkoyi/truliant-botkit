@@ -1,0 +1,80 @@
+stages:
+  - smoke
+  - deploy_dev
+
+variables:
+  BASE_DIR: "/opt/koreai/BotKit"
+  SHARED_CONFIG: "/opt/koreai/BotKit/shared/config.json"
+  RELEASE_ID: "${CI_COMMIT_SHORT_SHA}-${CI_PIPELINE_ID}"
+  RELEASE_DIR: "/opt/koreai/BotKit/releases/${CI_COMMIT_SHORT_SHA}-${CI_PIPELINE_ID}"
+  CURRENT_LINK: "/opt/koreai/BotKit/current"
+  SMOKE_PORT: "18003"
+
+smoke:
+  stage: smoke
+  script:
+    - echo "Node:" && node -v
+    - echo "NPM:" && npm -v
+
+    # Create a safe temp folder
+    - rm -rf /tmp/botkit-smoke
+    - mkdir -p /tmp/botkit-smoke
+    - rsync -av --delete ./ /tmp/botkit-smoke/
+    - cd /tmp/botkit-smoke
+
+    # Use the real shared config, but override ONLY the port for smoke run
+    - test -f "${SHARED_CONFIG}"
+    - cp "${SHARED_CONFIG}" ./config.json
+    - node -e "
+        const fs=require('fs');
+        const p='config.json';
+        const j=JSON.parse(fs.readFileSync(p,'utf8'));
+        j.server=j.server||{};
+        j.server.port=Number(process.env.SMOKE_PORT||18003);
+        fs.writeFileSync(p, JSON.stringify(j,null,2));
+      "
+
+    # Install production deps
+    - npm ci --omit=dev
+
+    # Start BotKit on smoke port
+    - node app.js > /tmp/botkit-smoke.log 2>&1 &
+    - echo $! > /tmp/botkit-smoke.pid
+    - sleep 6
+
+    # Verify process is alive
+    - ps -p "$(cat /tmp/botkit-smoke.pid)"
+
+    # Verify HTTP responds on smoke port (we accept any HTTP code)
+    - curl -I --max-time 5 "http://127.0.0.1:${SMOKE_PORT}" || (echo "Smoke check failed. Logs:" && tail -n 50 /tmp/botkit-smoke.log && exit 1)
+
+    # Stop smoke process
+    - kill "$(cat /tmp/botkit-smoke.pid)" || true
+
+deploy_dev:
+  stage: deploy_dev
+  script:
+    - echo "Deploying release ${RELEASE_ID}"
+    - mkdir -p "${RELEASE_DIR}"
+
+    # Copy code into release folder (exclude git + pipeline file)
+    - rsync -av --delete --exclude ".git/" --exclude ".gitlab-ci.yml" ./ "${RELEASE_DIR}/"
+
+    # Link shared config (keeps secrets out of repo)
+    - ln -sfn "${SHARED_CONFIG}" "${RELEASE_DIR}/config.json"
+
+    # Install prod deps in release folder
+    - cd "${RELEASE_DIR}"
+    - npm ci --omit=dev
+
+    # Switch current symlink
+    - ln -sfn "${RELEASE_DIR}" "${CURRENT_LINK}"
+
+    # Restart BotKit using local PM2 (because global pm2 is not installed)
+    - cd "${CURRENT_LINK}"
+    - npx pm2 restart kore-botkit || npx pm2 start app.js --name kore-botkit
+    - npx pm2 save
+    - npx pm2 status
+
+  only:
+    - develop
